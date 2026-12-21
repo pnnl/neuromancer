@@ -1,118 +1,117 @@
-# -*- coding: utf-8 -*-
+"""
+Lipschitz constant estimation with eclipse-nn
+
+How to use eclipse-nn to compute certified upper bounds on the Lipschitz constant of
+feedforward and residual neural networks:
+    - global bounds for feedforward neural networks (ECLipsE, ECLipsE-Fast)
+    - local bounds for feedforward neural networks (ECLipsE-Gen-Local)
+    - global and local bounds for residual neural networks (ECLipsE-ResNN)
+
+Method details: https://github.com/YuezhuXu/ECLipsE
+Install: pip install "eclipse-nn>=0.1.8"
+"""
+
+import torch
 import torch.nn as nn
-import numpy as np
-import torch
-import os
 
-from eclipse_nn.LipConstEstimator import LipConstEstimator
+from eclipse_nn import LipConstEstimator
 
 
-## Model1: create estimator by torch model
-class SimpleNet(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.fc1 = nn.Linear(64, 64)
-        self.act1 = nn.ReLU()
-        self.fc2 = nn.Linear(64, 32)
-        self.act2 = nn.Tanh()
-        self.fc3 = nn.Linear(32, 2)
-        
-    def forward(self, x):
-        x = self.act1(self.fc1(x))
-        x = self.act2(self.fc2(x))
-        return self.fc3(x)
+
+if __name__ == "__main__":
+
+    torch.manual_seed(0)
+
+    """Creating a Lipschitz estimator"""
 
 
-# torch model
-model_t = SimpleNet()
-# create estimator with the model
-est_t = LipConstEstimator(model=model_t)
-# show model information (optional)
-est_t.model_review()
+    """From a PyTorch model"""
+
+    model = nn.Sequential(
+        nn.Linear(4, 32),
+        nn.ReLU(),
+        nn.Linear(32, 32),
+        nn.ReLU(),
+        nn.Linear(32, 2),
+    ).double()
+
+    est = LipConstEstimator(model=model)
+    est.model_review()
 
 
-## Model 2: create estimator by given weights
-import requests
-import numpy as np
-import torch
+    """From weights and biases"""
 
-# Raw URL of weights.npz (replace with your actual raw link)
-url = "https://raw.githubusercontent.com/YuezhuXu/ECLipsE/498af938ce64b5a0c9da9864a90ba43ef1afcb9c/sampleweights/npz/lyr2n80test1.npz"
+    linear_layers = [layer for layer in model if isinstance(layer, nn.Linear)]
+    weights = [layer.weight.detach().clone() for layer in linear_layers]
+    biases = [layer.bias.detach().clone().reshape(-1, 1) for layer in linear_layers]
 
-# Download and save the file locally
-response = requests.get(url)
-response.raise_for_status()
-with open("weights.npz", "wb") as f:
-    f.write(response.content)
-
-# Load the npz
-weights_npz = np.load("weights.npz")
-
-weights = []
-wkeys = sorted(
-    [k for k in weights_npz.files if k.startswith("w")],
-    key=lambda k: int(k[1:])  # numeric sort by suffix
-)
-
-for k in wkeys:
-    Wi = torch.tensor(weights_npz[k], dtype=torch.float64)
-    weights.append(Wi)
-    
-est_w = LipConstEstimator(weights=weights)
-
-## Model 3: create stimator by nothing (randomly generate a FNN)
-est_n = LipConstEstimator()
-# assign layer information
-est_n.generate_random_weights([10,40,3])
+    est_w = LipConstEstimator(weights=weights, biases=biases)
+    est_w_sigmoid = LipConstEstimator(weights=weights, alphas=[0.0, 0.0], betas=[0.25, 0.25])
 
 
-## Assign the method for all the three models and estimate
-## Model 1
-lip_trivial_t = est_t.estimate(method='trivial')
-lip_fast_t = est_t.estimate(method='ECLipsE_Fast')
-lip_acc_t = est_t.estimate(method='ECLipsE') # dies
+    """Randomly generated network"""
 
-# show results
-print('For estimator created by a torch model.')
-print(f'Trivial Lipschitz estimate = {lip_trivial_t}')
-print(f'Lipschitz estimate from EClipsE Fast = {lip_fast_t}')
-print(f'Lipschitz estimate from EClipsE = {lip_acc_t}')
-
-# relative tightness
-print(f'Ratio Fast = {lip_fast_t / lip_trivial_t}')
-print(f'Ratio Acc = {lip_acc_t / lip_trivial_t}')
+    est_random = LipConstEstimator()
+    est_random.generate_random_weights([10, 40, 40, 3], seed=0)
 
 
-## Model 2
-lip_trivial_w = est_w.estimate(method='trivial')
-lip_fast_w = est_w.estimate(method='ECLipsE_Fast')
-lip_acc_w = est_w.estimate(method='ECLipsE')
+    """Global Lipschitz bounds for feedforward neural networks"""
 
-# show results
-print("For estimator created by given weights.")
-print(f'Trivial Lipschitz estimate = {lip_trivial_w}')
-print(f'Lipschitz estimate from EClipsE Fast = {lip_fast_w}')
-print(f'Lipschitz estimate from EClipsE = {lip_acc_w}')
+    for method in ["trivial", "ECLipsE_Fast", "ECLipsE"]:
+        print(f"{method}: {float(est.estimate(method=method)):.4f}")
 
 
-# relative tightness
-print(f'Ratio Fast = {lip_fast_w / lip_trivial_w}')
-print(f'Ratio Acc = {lip_acc_w / lip_trivial_w}')
+    """Local Lipschitz bounds for feedforward neural networks"""
+
+    center = torch.zeros(4, dtype=torch.float64)
+    epsilon = 0.5
+
+    for algo in ["CF", "Fast", "Acc"]:
+        lip, time_used, exit_code = est.estimate_gen_local(center=center, epsilon=epsilon, actv="relu", algo=algo)
+        print(f"ECLipsE-Gen-Local-{algo}: {float(lip):.4f} ({time_used:.3f} s, exit code {exit_code})")
 
 
-## Model 3
-lip_trivial_n = est_n.estimate(method='trivial')
-lip_fast_n = est_n.estimate(method='ECLipsE_Fast')
-lip_acc_n = est_n.estimate(method='ECLipsE') 
+    """Lipschitz bounds for residual neural networks"""
 
-# show results
-print('For estimator created by nothing.')
-print(f'Trivial Lipschitz estimate = {lip_trivial_n}')
-print(f'Lipschitz estimate from EClipsE Fast = {lip_fast_n}')
-print(f'Lipschitz estimate from EClipsE = {lip_acc_n}')
+    class ResNN(nn.Module):
+        def __init__(self, n, hidden):
+            super().__init__()
+            self.branch = nn.Sequential(
+                nn.Linear(n, hidden),
+                nn.ReLU(),
+                nn.Linear(hidden, hidden),
+                nn.ReLU(),
+                nn.Linear(hidden, n),
+            )
+            self.A = nn.Linear(n, n, bias=False)
+            self.B = nn.Linear(n, n, bias=False)
 
-# relative tightness
-print(f'Ratio Fast = {lip_fast_n / lip_trivial_n}')
-print(f'Ratio Acc = {lip_acc_n / lip_trivial_n}')
+        def forward(self, z):
+            return self.A(z) + self.B(self.branch(z))
+
+    resnn = ResNN(n=4, hidden=32).double()
+    est_res = LipConstEstimator(model=resnn)
+    est_res.model_review()
 
 
+    """From weights and residual matrices"""
+
+    branch_layers = [layer for layer in resnn.branch if isinstance(layer, nn.Linear)]
+    est_res_w = LipConstEstimator(
+        weights=[layer.weight.detach() for layer in branch_layers],
+        biases=[layer.bias.detach() for layer in branch_layers],
+        A=resnn.A.weight.detach(),
+        B=resnn.B.weight.detach(),
+        activation="relu",
+    )
+
+
+    """Global and local bounds"""
+
+    for algo in ["CF", "Fast", "Acc"]:
+        lip, time_used, info = est_res.estimate_resnn_global(algo=algo)
+        print(f"ECLipsE-ResNN-Global-{algo}: {lip:.4f} ({time_used:.3f} s)")
+
+    for algo in ["CF", "Fast", "Acc"]:
+        lip, time_used, info = est_res.estimate_resnn_local(center=torch.zeros(4, dtype=torch.float64), epsilon=0.5, algo=algo)
+        print(f"ECLipsE-ResNN-Local-{algo}: {lip:.4f} ({time_used:.3f} s)")

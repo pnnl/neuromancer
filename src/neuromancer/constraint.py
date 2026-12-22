@@ -598,10 +598,12 @@ class Variable(nn.Module):
         kwargs = {} if kwargs is None else kwargs
 
         variables = tuple([a for a in args if isinstance(a, Variable)])
-        non_variable_args = tuple([a for a in args if not isinstance(a, Variable)])
 
         def wrapped(*call_args, **call_kwargs):
-            all_args = non_variable_args + call_args
+            # call_args holds the values of the Variable arguments, in the order they were passed.
+            # Put each one back at its original position so func sees the arguments as written.
+            values = iter(call_args)
+            all_args = tuple(next(values) if isinstance(a, Variable) else a for a in args)
             all_kwargs = kwargs | call_kwargs
             return func(*all_args, **all_kwargs)
 

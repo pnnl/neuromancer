@@ -2,7 +2,8 @@ import numpy as np
 import torch
 
 from neuromancer.constraint import variable
-from neuromancer.loss import PenaltyLoss, BarrierLoss
+from neuromancer.loss import PenaltyLoss, BarrierLoss, AugmentedLagrangeLoss
+from neuromancer.dataset import StaticDataset
 
 from hypothesis import given, settings, strategies as st
 from hypothesis.extra.numpy import arrays
@@ -115,3 +116,34 @@ def test_mul(multiplier, p, x, y, aggLoss, problems, weight):
     assert torch.isclose(multiplier * output["penalty_loss"], weighted_output["penalty_loss"])
     assert torch.isclose(multiplier * output["loss"], weighted_output["loss"])
 
+
+
+def _augmented_lagrange_loss(nsamples, batch_size):
+    dataset = StaticDataset({'p': np.zeros((nsamples, 1))}, name='train')
+    loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, collate_fn=dataset.collate_fn)
+    x, p = variable('x'), variable('p')
+    loss = AugmentedLagrangeLoss([(x ** 2).minimize(name='obj')], [(x <= p)], loader)
+    loss.train()
+    return loss
+
+
+def test_augmented_lagrange_minibatch():
+    # A batch smaller than the dataset used to fail with a shape mismatch between the
+    # per-sample penalty weights (nsamples, 1) and the batch penalties (batch, 1).
+    loss = _augmented_lagrange_loss(nsamples=10, batch_size=4)
+    batch = {'x': torch.ones(4, 1), 'p': torch.zeros(4, 1), 'index': torch.tensor([0, 1, 2, 3]), 'epoch': 0}
+    out = loss(batch)
+    assert torch.isfinite(out['loss'])
+
+
+def test_augmented_lagrange_uses_each_samples_penalty_weight():
+    loss = _augmented_lagrange_loss(nsamples=10, batch_size=2)
+    loss(  # first training call initializes the multipliers
+        {'x': torch.zeros(2, 1), 'p': torch.zeros(2, 1), 'index': torch.tensor([0, 1]), 'epoch': 0})
+    loss.mu = torch.arange(1., 11.).unsqueeze(-1)  # mu_i = i + 1
+    index = torch.tensor([7, 2])
+    x = torch.tensor([[1.], [3.]])
+    out = loss({'x': x, 'p': torch.zeros(2, 1), 'index': index, 'epoch': 0})
+    # violations of x <= 0 are x, so the batch penalties are x**2 weighted by the batch's own mu
+    expected = torch.mean(loss.mu[index] * x ** 2)
+    assert torch.allclose(out['mu_scaled_penalty_loss'], expected)

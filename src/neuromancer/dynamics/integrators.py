@@ -293,7 +293,10 @@ class Runge_Kutta_Fehlberg(Integrator):
         :param h: (float) integration step size
         """
         super().__init__(block=block, interp_u=interp_u, h=h)
-        self.local_error = []
+        # Local truncation error estimate (5th minus 4th order solution) of the most recent step,
+        # detached from the autograd graph. Only the latest step is kept so memory stays constant
+        # over long rollouts and training runs.
+        self.local_error = None
 
     def integrate(self, x, *args):
         """
@@ -312,7 +315,7 @@ class Runge_Kutta_Fehlberg(Integrator):
         x_t1_high = x + h * (
                     k1 * 16 / 135 + k3 * 6656 / 12825 + k4 * 28561 / 56430 - 9 / 50 * k5 + k6 * 2 / 55)  # high order
         x_t1_low = x + h * (k1 * 25 / 216 + k3 * 1408 / 2565 + k4 * 2197 / 4104 - 1 / 5 * k5)  # low order
-        self.local_error.append(x_t1_high - x_t1_low)
+        self.local_error = (x_t1_high - x_t1_low).detach()
         return x_t1_high
 
 

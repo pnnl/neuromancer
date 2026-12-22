@@ -83,3 +83,33 @@ def test_integrator_white_ode_auto_hybrid_shape(batchsize, integrator, ode):
     assert y.shape[0] == batchsize and y.shape[1] == fx.out_features
 
 
+
+
+def _saved_module_nbytes(module):
+    import io
+    buffer = io.BytesIO()
+    torch.save(module, buffer)
+    return buffer.getbuffer().nbytes
+
+
+def test_rkf_does_not_accumulate_local_errors():
+    # Each step used to append its error estimate, with its autograd graph, to a list
+    # that was never cleared, so memory and the pickled module grew with every call.
+    torch.manual_seed(0)
+    rkf = integrators.Runge_Kutta_Fehlberg(MLP(3, 3, hsizes=[16]), h=0.1)
+    x = torch.randn(8, 3)
+    rkf(x)
+    size_after_one_step = _saved_module_nbytes(rkf)
+    for _ in range(200):
+        x = rkf(x)
+    assert _saved_module_nbytes(rkf) == size_after_one_step
+
+
+def test_rkf_local_error_is_last_step_estimate():
+    torch.manual_seed(0)
+    rkf = integrators.Runge_Kutta_Fehlberg(MLP(3, 3, hsizes=[16]), h=0.1)
+    x = torch.randn(8, 3)
+    rkf(rkf(x))
+    assert rkf.local_error.shape == x.shape
+    # the stored estimate does not keep the step's autograd graph alive
+    assert rkf.local_error.grad_fn is None and not rkf.local_error.requires_grad

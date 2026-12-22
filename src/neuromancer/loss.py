@@ -330,7 +330,8 @@ class AugmentedLagrangeLoss(AggregateLoss):
                 sigma_update = ~update_lm * self.sigma + update_lm
                 self.mu[input_dict['index']] = torch.clamp(sigma_update * self.mu[input_dict['index']], max=self.mu_max)
 
-            mu_scaled_penalty_loss = torch.mean(self.mu * penalties)
+            # weight each sample's penalty by its own mu; self.mu holds one entry per training sample
+            mu_scaled_penalty_loss = torch.mean(self.mu[input_dict['index']] * penalties)
             # con_lagrangian for ineq constraints
             con_lagrangian = torch.mean(torch.bmm(self.lm[input_dict['index']].unsqueeze(1), F.relu(C).unsqueeze(-1)))
             # calculate total augmented lagrangian loss

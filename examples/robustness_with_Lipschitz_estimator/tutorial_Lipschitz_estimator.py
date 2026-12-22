@@ -1,16 +1,25 @@
 """
-Lipschitz constant estimation with eclipse-nn
+Package eclipse-nn tutorial
 
-How to use eclipse-nn to compute certified upper bounds on the Lipschitz constant of
-feedforward and residual neural networks:
-    - global bounds for feedforward neural networks (ECLipsE, ECLipsE-Fast)
-    - local bounds for feedforward neural networks (ECLipsE-Gen-Local)
-    - global and local bounds for residual neural networks (ECLipsE-ResNN)
+Package eclipse-nn is for strict, accurate, efficient, and scalable l2-norm Lipschitz
+estimates on feedforward and residual neural networks, both globally and locally.
 
+LipConstEstimator is a wrapper around your network:
+    1. build the estimator:  LipConstEstimator(...)
+    2. choose a method
+    3. estimate:             estimate(...), estimate_gen_local(...),
+                             estimate_resnn_global(...), estimate_resnn_local(...)
+
+All methods return a certified upper bound on the Lipschitz constant (smaller = tighter):
+    - global bounds for feedforward neural networks (trivial, ECLipsE_Fast, ECLipsE)
+    - local bounds for feedforward neural networks (ECLipsE-Gen-Local: CF, Fast, Acc)
+    - global and local bounds for residual neural networks (ECLipsE-ResNN: CF, Fast, Acc)
+
+Install: pip install "eclipse-nn>=0.1.9"
 Method details: https://github.com/YuezhuXu/ECLipsE
-Install: pip install "eclipse-nn>=0.1.8"
 """
 
+import time
 import torch
 import torch.nn as nn
 
@@ -58,14 +67,18 @@ if __name__ == "__main__":
     """Global Lipschitz bounds for feedforward neural networks"""
 
     for method in ["trivial", "ECLipsE_Fast", "ECLipsE"]:
-        print(f"{method}: {float(est.estimate(method=method)):.4f}")
+        start = time.perf_counter()
+        lip = est.estimate(method=method)    # certified global bound
+        time_used = time.perf_counter() - start
+        print(f"{method}: {float(lip):.4f} ({time_used:.3f} s)")
 
 
     """Local Lipschitz bounds for feedforward neural networks"""
 
-    center = torch.zeros(4, dtype=torch.float64)
-    epsilon = 0.5
+    center = torch.zeros(4, dtype=torch.float64)    # x_0: the network has 4 inputs
+    epsilon = 0.5                                   # the bound holds for ||x - x_0||_2 <= 0.5
 
+    # exit_code: 0 = valid bound, -1 = no certificate found (lip is nan)
     for algo in ["CF", "Fast", "Acc"]:
         lip, time_used, exit_code = est.estimate_gen_local(center=center, epsilon=epsilon, actv="relu", algo=algo)
         print(f"ECLipsE-Gen-Local-{algo}: {float(lip):.4f} ({time_used:.3f} s, exit code {exit_code})")
@@ -106,12 +119,19 @@ if __name__ == "__main__":
     )
 
 
-    """Global and local bounds"""
+    """Global bounds for residual neural networks"""
 
+    # info: dictionary with details, info['status'] is 'success' when the bound is certified
     for algo in ["CF", "Fast", "Acc"]:
         lip, time_used, info = est_res.estimate_resnn_global(algo=algo)
-        print(f"ECLipsE-ResNN-Global-{algo}: {lip:.4f} ({time_used:.3f} s)")
+        print(f"ECLipsE-ResNN-Global-{algo}: {lip:.4f} ({time_used:.3f} s, {info['status']})")
+
+
+    """Local bounds for residual neural networks"""
+
+    center = torch.zeros(4, dtype=torch.float64)    # z_0: the residual network has 4 inputs
+    epsilon = 0.5                                   # the bound holds for ||z - z_0||_2 <= 0.5
 
     for algo in ["CF", "Fast", "Acc"]:
-        lip, time_used, info = est_res.estimate_resnn_local(center=torch.zeros(4, dtype=torch.float64), epsilon=0.5, algo=algo)
-        print(f"ECLipsE-ResNN-Local-{algo}: {lip:.4f} ({time_used:.3f} s)")
+        lip, time_used, info = est_res.estimate_resnn_local(center=center, epsilon=epsilon, algo=algo)
+        print(f"ECLipsE-ResNN-Local-{algo}: {lip:.4f} ({time_used:.3f} s, {info['status']})")

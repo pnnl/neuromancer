@@ -1,7 +1,21 @@
-# -*- coding: utf-8 -*-
+"""
+Learning to stabilize a linear system with certified robustness and stability
+
+We learn a neural controller for a double integrator system with differentiable predictive
+control (DPC), and use eclipse-nn in two ways.
+    1. certification. A Lipschitz bound of the controller certifies its robustness. A Lipschitz
+       bound of the closed loop below 1 in a ball around the equilibrium certifies stability,
+       i.e., every trajectory starting in the ball stays in it and converges to the equilibrium
+    2. learning. The Lipschitz bound of the controller is added to the training loss to learn a
+       controller with a smaller certified deviation range
+
+Install: pip install neuromancer "eclipse-nn>=0.1.9"
+"""
+
 import torch
-from torch import func
 import copy
+import numpy as np
+import matplotlib.pyplot as plt
 from neuromancer.system import Node, System
 from neuromancer.modules import blocks
 from neuromancer.dataset import DictDataset
@@ -11,273 +25,290 @@ from neuromancer.problem import Problem
 from neuromancer.trainer import Trainer
 from neuromancer.plot import pltCL, pltPhase
 
+from eclipse_nn import LipConstEstimator, ECLipsE_Fast
 
-from eclipse_nn.LipConstEstimator import LipConstEstimator
-
-import random
-import numpy as np
-
-# Python built-in random
-random.seed(42)
-
-# NumPy
-np.random.seed(42)
-
-# PyTorch (CPU and GPU)
-torch.manual_seed(42)
-torch.cuda.manual_seed(42)
-torch.cuda.manual_seed_all(42)   # if using multi-GPU
+import warnings
+warnings.filterwarnings("ignore")
 
 
+if __name__ == "__main__":
 
-# Double integrator parameters
-nx = 2
-nu = 1
-A = torch.tensor([[1.2, 1.0],
-                  [0.0, 1.0]])
-B = torch.tensor([[1.0],
-                  [0.5]])
-
-# linear state space model
-xnext = lambda x, u: x @ A.T + u @ B.T    
-double_integrator = Node(xnext, ['X', 'U'], ['X'], name='integrator')
+    # Set random seeds
+    np.random.seed(42)
+    torch.manual_seed(42)
 
 
-# Training dataset generation
-train_data = DictDataset({'X': 3.*torch.randn(3333, 1, nx)}, name='train')  # Split conditions into train and dev
-dev_data = DictDataset({'X': 3.*torch.randn(3333, 1, nx)}, name='dev')
-train_loader = torch.utils.data.DataLoader(train_data, batch_size=3333,
-                                           collate_fn=train_data.collate_fn, shuffle=False)
-dev_loader = torch.utils.data.DataLoader(dev_data, batch_size=3333,
-                                         collate_fn=dev_data.collate_fn, shuffle=False)
+    """Node and System classes"""
 
-# neural control policy
-mlp = blocks.MLP(nx, nu, bias=True,
-                 linear_map=torch.nn.Linear,
-                 nonlin=torch.nn.ReLU,
-                 hsizes=[20, 20, 20, 20])
-policy = Node(mlp, ['X'], ['U'], name='policy')
+    # Double integrator parameters
+    nx = 2
+    nu = 1
+    A = torch.tensor([[1.2, 1.0],
+                      [0.0, 1.0]])
+    B = torch.tensor([[1.0],
+                      [0.5]])
 
-# closed loop system definition
-cl_system = System([policy, double_integrator])
-# cl_system.show()
-
-# Define optimization problem
-u = variable('U')
-x = variable('X')
-action_loss = 0.0001 * (u == 0.)^2  # control penalty
-regulation_loss = 10. * (x == 0.)^2  # target position
-loss = PenaltyLoss([action_loss, regulation_loss], [])
-problem = Problem([cl_system], loss)
-optimizer = torch.optim.AdamW(policy.parameters(), lr=0.001)
+    # linear state space model
+    xnext = lambda x, u: x @ A.T + u @ B.T    
+    double_integrator = Node(xnext, ['X', 'U'], ['X'], name='integrator')
 
 
-trainer = Trainer(
-    problem,
-    train_loader,
-    dev_loader,
-    dev_loader,
-    optimizer=optimizer,
-    epochs=1000,
-    train_metric="train_loss",
-    dev_metric="dev_loss",
-    eval_metric='dev_loss',
-    warmup=50,
-)
+    """Training dataset generation"""
+
+    # Training dataset generation
+    train_data = DictDataset({'X': 3.*torch.randn(3333, 1, nx)}, name='train')  # Split conditions into train and dev
+    dev_data = DictDataset({'X': 3.*torch.randn(3333, 1, nx)}, name='dev')
+    train_loader = torch.utils.data.DataLoader(train_data, batch_size=3333,
+                                               collate_fn=train_data.collate_fn, shuffle=False)
+    dev_loader = torch.utils.data.DataLoader(dev_data, batch_size=3333,
+                                             collate_fn=dev_data.collate_fn, shuffle=False)
 
 
-# Train model with prediction horizon of 2
-cl_system.nsteps = 2
-best_model = trainer.train()
+    """Standard DPC"""
 
-## We warm-start from the standard trained policy and fine-tune with a Jacobian penalty on u=NN(x)
-# reuse the trained NN
-policy_reg = copy.deepcopy(policy)
-model = policy_reg.callable
+    # neural control policy
+    mlp = blocks.MLP(nx, nu, bias=True,
+                     linear_map=torch.nn.Linear,
+                     nonlin=torch.nn.ReLU,
+                     hsizes=[20, 20, 20, 20])
+    policy = Node(mlp, ['X'], ['U'], name='policy')
 
-def jac_calculator(X):
-    batch_jac = func.vmap(
-        func.jacrev(lambda x_single: model(x_single.unsqueeze(0)).view(-1))
-    )(X)  # [Batch, nu, nx]
-    return torch.linalg.norm(batch_jac, ord='fro', dim=(-2, -1)).unsqueeze(-1)  # [Batch, 1]
+    # closed loop system definition
+    cl_system = System([policy, double_integrator])
+    # cl_system.show()
 
-jac_fro = Node(jac_calculator, ['X'], ['Jfro'], name='jac_fro')
+    # Define optimization problem
+    u = variable('U')
+    x = variable('X')
+    action_loss = 0.0001 * (u == 0.)^2  # control penalty
+    regulation_loss = 10. * (x == 0.)^2  # target position
+    loss = PenaltyLoss([action_loss, regulation_loss], [])
+    problem = Problem([cl_system], loss)
+    optimizer = torch.optim.AdamW(policy.parameters(), lr=0.001)
 
-# closed loop system definition (add the jac_fro node)
-cl_system_reg = System([policy_reg, double_integrator, jac_fro])
+    trainer = Trainer(
+        problem,
+        train_loader,
+        dev_loader,
+        dev_loader,
+        optimizer=optimizer,
+        epochs=1000,
+        train_metric="train_loss",
+        dev_metric="dev_loss",
+        eval_metric='dev_loss',
+        warmup=50,
+    )
 
-
-# variables
-u = variable('U')
-x = variable('X')
-j = variable('Jfro')   # from the Jacobian-Fro node
-
-action_loss     =  0.0001 * (u == 0.)^2       
-regulation_loss = 10. * (x == 0.)^2     
-jac_loss    = 0.1 * (j == 0.)^2 
-
-loss_reg = PenaltyLoss([action_loss, regulation_loss,jac_loss], [])
-problem_reg = Problem([cl_system_reg], loss_reg)
-
-optimizer = torch.optim.AdamW(policy_reg.parameters(), lr=0.0003)
-
-
-trainer_reg = Trainer(
-    problem_reg,
-    train_loader,
-    dev_loader,
-    dev_loader,
-    optimizer=optimizer,
-    epochs=500,
-    train_metric="train_loss",
-    dev_metric="dev_loss",
-    eval_metric='dev_loss',
-    warmup=50,
-)
+    # Train model with prediction horizon of 2
+    cl_system.nsteps = 2
+    best_model = trainer.train()
 
 
-# Train model with prediction horizon of 2
-cl_system_reg.nsteps = 2
-best_model_reg = trainer_reg.train()
+    """DPC with Lipschitz regularization"""
+
+    # reuse the trained NN
+    policy_reg = copy.deepcopy(policy)
+    model_reg = policy_reg.callable
+
+    def lipschitz_bound(X):
+        # certified Lipschitz bound of the policy, differentiable with respect to its weights
+        weights = [layer.weight.double() for layer in model_reg.linear]
+        n_hidden = len(weights) - 1
+        lip = ECLipsE_Fast(weights, alphas=[0.] * n_hidden, betas=[1.] * n_hidden)  # slope of ReLU is in [0, 1]
+        return lip.to(X.dtype).expand(X.shape[0], 1)  # [Batch, 1]
+
+    lip_node = Node(lipschitz_bound, ['X'], ['L_pi'], name='lipschitz')
+
+    # closed loop system definition (add the lip_node)
+    cl_system_reg = System([policy_reg, double_integrator, lip_node])
+
+    # variables
+    u = variable('U')
+    x = variable('X')
+    lip = variable('L_pi')   # from the Lipschitz node
+
+    action_loss     =  0.0001 * (u == 0.)^2       
+    regulation_loss = 10. * (x == 0.)^2     
+    lipschitz_loss = 3. * (lip == 0.)^2  # robustness penalty
+
+    loss_reg = PenaltyLoss([action_loss, regulation_loss, lipschitz_loss], [])
+    problem_reg = Problem([cl_system_reg], loss_reg)
 
 
-## We warm-start from the standard trained policy and fine-tune with a Jacobian penalty on the closed-loop map x -> f(x,NN(x))
-# reuse the trained NN
-policy_reg_cl = copy.deepcopy(policy)
-model_cl = policy_reg_cl.callable
+    optimizer = torch.optim.AdamW(policy_reg.parameters(), lr=0.0003)
 
-def jac_cl_calculator(X):
-    batch_j_pi = func.vmap(
-        func.jacrev(lambda x_single: model_cl(x_single.unsqueeze(0)).view(-1))
-    )(X)  # [Batch, nu, nx]
-
-    A_ = A.to(device=X.device, dtype=X.dtype)
-    B_ = B.to(device=X.device, dtype=X.dtype)
-
-    J_cl = A_ + torch.matmul(B_, batch_j_pi)  # [Batch, nx, nx]
-    return torch.linalg.norm(J_cl, ord='fro', dim=(-2, -1)).unsqueeze(-1)  # [Batch, 1]
-
-jac_cl_node = Node(jac_cl_calculator, ['X'], ['Jcl_fro'], name='jac_cl')
-
-# closed loop system definition (add the jac_cl_node)
-cl_system_reg_cl = System([policy_reg_cl, double_integrator, jac_cl_node])
-
-# variables
-u = variable('U')
-x = variable('X')
-jcl = variable('Jcl_fro')   # from the Jacobian-Fro node
-
-action_loss     =  0.0001 * (u == 0.)^2       
-regulation_loss = 10. * (x == 0.)^2     
-jac_cl_loss    = 4 * (jcl == 0.)^2 
-
-loss_reg_cl = PenaltyLoss([action_loss, regulation_loss,jac_cl_loss], [])
-problem_reg_cl = Problem([cl_system_reg_cl], loss_reg_cl)
+    trainer_reg = Trainer(
+        problem_reg,
+        train_loader,
+        dev_loader,
+        dev_loader,
+        optimizer=optimizer,
+        epochs=500,
+        train_metric="train_loss",
+        dev_metric="dev_loss",
+        eval_metric='dev_loss',
+        warmup=50,
+    )
 
 
-optimizer = torch.optim.AdamW(policy_reg_cl.parameters(), lr=0.0003)
-
-trainer_reg_cl = Trainer(
-    problem_reg_cl,
-    train_loader,
-    dev_loader,
-    dev_loader,
-    optimizer=optimizer,
-    epochs=500,
-    train_metric="train_loss",
-    dev_metric="dev_loss",
-    eval_metric='dev_loss',
-    warmup=50,
-)
+    # Train model with prediction horizon of 2
+    cl_system_reg.nsteps = 2
+    best_model_reg = trainer_reg.train()
 
 
-# Train model with prediction horizon of 2
-cl_system_reg_cl.nsteps = 2
-best_model_reg_cl = trainer_reg_cl.train()
+    """Evaluation of standard DPC"""
+
+    # Test best model with a rollout of 30 steps
+    problem.load_state_dict(best_model)
+    data = {'X': torch.ones(1, 1, nx, dtype=torch.float32)}
+    nsteps = 30
+    cl_system.nsteps = nsteps
+    trajectories = cl_system(data)
+    pltCL(Y=trajectories['X'].detach().reshape(nsteps+1, 2), U=trajectories['U'].detach().reshape(nsteps, 1), figname='cl.png')
+    pltPhase(X=trajectories['X'].detach().reshape(nsteps+1, 2), figname='phase.png')
 
 
-## We evaluate all three controllers on a longer rollout horizon and compare state trajectories and control inputs
-# Test best model with prediction horizon of 30
-problem.load_state_dict(best_model)
-data = {'X': torch.ones(1, 1, nx, dtype=torch.float32)}
-nsteps = 30
-cl_system.nsteps = nsteps
-trajectories = cl_system(data)
-pltCL(Y=trajectories['X'].detach().reshape(nsteps+1, 2), U=trajectories['U'].detach().reshape(nsteps, 1), figname='cl.png')
-pltPhase(X=trajectories['X'].detach().reshape(nsteps+1, 2), figname='phase.png')
+    """Evaluation of DPC with Lipschitz regularization"""
 
-# Test best model with prediction horizon of 50
-problem_reg.load_state_dict(best_model_reg)
-data = {'X': torch.ones(1, 1, nx, dtype=torch.float32)}
-nsteps = 30
-cl_system_reg.nsteps = nsteps
-trajectories = cl_system_reg(data)
-pltCL(Y=trajectories['X'].detach().reshape(nsteps+1, 2), U=trajectories['U'].detach().reshape(nsteps, 1), figname='cl.png')
-pltPhase(X=trajectories['X'].detach().reshape(nsteps+1, 2), figname='phase.png')
-
-# Test best model with prediction horizon of 50
-problem_reg_cl.load_state_dict(best_model_reg_cl)
-data = {'X': torch.ones(1, 1, nx, dtype=torch.float32)}
-nsteps = 30
-cl_system_reg_cl.nsteps = nsteps
-trajectories = cl_system_reg_cl(data)
-pltCL(Y=trajectories['X'].detach().reshape(nsteps+1, 2), U=trajectories['U'].detach().reshape(nsteps, 1), figname='cl.png')
-pltPhase(X=trajectories['X'].detach().reshape(nsteps+1, 2), figname='phase.png')
-
-## Now we estimate the Lipschitz constant of all the three neural controllers u=NN(x).
-import re
-
-def extract_eclipse_tensors(model_dict, device='cpu'):
-    """
-    Extracts weights from a Neuromancer state_dict as a list of Double-Precision Tensors
-    suitable for eclipse-nn input.
-    
-    Args:
-        model_dict (dict): The state_dict from best_model (e.g., best_model_reg)
-        device (str): 'cpu' or 'cuda'.
-    
-    Returns:
-        weights (list of torch.Tensor): [W1, W2, ..., Wn] in float64
-    """
-    layer_weights = {}
-    
-    # Regex to capture layer index from keys like 'nodes.0...linear.0.weight'
-    pattern = re.compile(r"linear\.(\d+)\.(weight)")
-    
-    for key, val in model_dict.items():
-        match = pattern.search(key)
-        if match:
-            layer_idx = int(match.group(1))
-            
-            # CRITICAL FIX: Add .double() to match eclipse-nn's float64 requirement
-            w_tensor = val.detach().clone().double().to(device)
-            
-            layer_weights[layer_idx] = w_tensor
-
-    # Sort keys to ensure order: Layer 0 -> Layer 1 -> ...
-    sorted_indices = sorted(layer_weights.keys())
-    
-    weights_list = [layer_weights[i] for i in sorted_indices]
-    
-    print(f"Extracted {len(weights_list)} weight matrices (float64).")
-    return weights_list
+    # Test best model with a rollout of 30 steps
+    problem_reg.load_state_dict(best_model_reg)
+    data = {'X': torch.ones(1, 1, nx, dtype=torch.float32)}
+    nsteps = 30
+    cl_system_reg.nsteps = nsteps
+    trajectories = cl_system_reg(data)
+    pltCL(Y=trajectories['X'].detach().reshape(nsteps+1, 2), U=trajectories['U'].detach().reshape(nsteps, 1), figname='cl.png')
+    pltPhase(X=trajectories['X'].detach().reshape(nsteps+1, 2), figname='phase.png')
 
 
-Ws = extract_eclipse_tensors(best_model, device='cpu')
-est = LipConstEstimator(weights=Ws)
-lip = est.estimate(method='ECLipsE_Fast')
-print(f"The Lipschitz estimate for controller from standard training is {lip}")
+    """Robustness of the controller"""
+
+    controllers = {'standard DPC': policy, 'Lipschitz regularization': policy_reg}
+
+    def get_weights_and_biases(policy):
+        # linear layers of the policy network in double precision
+        layers = policy.callable.linear
+        weights = [layer.weight.detach().double() for layer in layers]
+        biases = [layer.bias.detach().double() for layer in layers]
+        return weights, biases
+
+    policy_bounds = {}
+    for name, pi in controllers.items():
+        weights, biases = get_weights_and_biases(pi)
+        est = LipConstEstimator(weights=weights, biases=biases)
+        policy_bounds[name] = float(est.estimate(method='ECLipsE'))    # certified global bound of the policy
+        print(f"{name}: L_pi = {policy_bounds[name]:.4f}")
 
 
+    """Robustness of the controller on a rollout"""
 
-Ws_reg = extract_eclipse_tensors(best_model_reg, device='cpu')
-est_reg = LipConstEstimator(weights=Ws_reg)
-lip_reg = est_reg.estimate(method='ECLipsE_Fast')
-print(f"The Lipschitz estimate for controller trained with regularization on the Jacobian of policy u=NN(x)  is {lip_reg}")
+    nsteps = 15
+    delta = 0.1    # size of the measurement error
+    angles = torch.arange(16) * 2 * np.pi / 16
+    directions = torch.stack([torch.cos(angles), torch.sin(angles)], dim=-1)
+    systems = {'standard DPC': cl_system, 'Lipschitz regularization': cl_system_reg}
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4), sharey=True)
+    for ax, (name, system), color in zip(axes, systems.items(), ['tab:blue', 'tab:orange']):
+        system.nsteps = nsteps
+        trajectories = system({'X': torch.ones(1, 1, nx)})
+        X = trajectories['X'][0, :nsteps].detach()
+        U = trajectories['U'][0, :, 0].detach()
+        # control inputs computed from the perturbed states
+        with torch.no_grad():
+            U_perturbed = controllers[name].callable(X.unsqueeze(1) + delta * directions).squeeze(-1)
+
+        band = policy_bounds[name] * delta
+        ax.fill_between(np.arange(nsteps), U - band, U + band, color=color, alpha=0.2, label='certified deviation')
+        ax.plot(U_perturbed, '.', color='gray', markersize=4)
+        ax.plot([], [], '.', color='gray', label='with measurement error')
+        ax.plot(U, 'o-', color=color, label='nominal control input')
+        ax.set_title(name)
+        ax.set_xlabel('time step $k$')
+        ax.legend()
+    axes[0].set_ylabel('control input $u_k$')
+    plt.show()
 
 
+    """Step 1. Find the equilibrium"""
 
-Ws_reg_cl = extract_eclipse_tensors(best_model_reg_cl, device='cpu')
-est_reg_cl = LipConstEstimator(weights=Ws_reg_cl)
-lip_reg_cl = est_reg_cl.estimate(method='ECLipsE_Fast')
-print(f"The Lipschitz estimate for controller trained with regularization on the Jacobian of closed-loop system  is {lip_reg_cl}")
+    A_d, B_d = A.double(), B.double()
+
+    def find_equilibrium(policy, nsteps=500):
+        pi = copy.deepcopy(policy.callable).double()
+        x = torch.zeros(1, nx, dtype=torch.float64)
+        with torch.no_grad():
+            for _ in range(nsteps):
+                x = x @ A_d.T + pi(x) @ B_d.T
+        return x.reshape(-1)
+
+    equilibria = {name: find_equilibrium(pi) for name, pi in controllers.items()}
+    for name, x_eq in equilibria.items():
+        print(f"{name}: x* = ({x_eq[0]:.4f}, {x_eq[1]:.4f})")
+
+
+    """Step 2. Build the estimator for the closed loop"""
+
+    def closed_loop_estimator(policy):
+        weights, biases = get_weights_and_biases(policy)
+        # multiply B into the last layer of the policy
+        weights[-1] = B_d @ weights[-1]
+        biases[-1] = B_d @ biases[-1]
+        return LipConstEstimator(weights=weights, biases=biases, A=A_d, B=torch.eye(nx, dtype=torch.float64), activation='relu')
+
+    estimators = {name: closed_loop_estimator(pi) for name, pi in controllers.items()}
+
+
+    """Step 3. Compute the bound for increasing radii"""
+
+    radii = np.arange(1, 31) * 0.01    # radii of the balls around the equilibrium: 0.01, 0.02, ..., 0.30
+
+    bounds = {}
+    for name, est in estimators.items():
+        bounds[name] = []
+        for r in radii:
+            lip, time_used, info = est.estimate_resnn_local(center=equilibria[name], epsilon=r, algo='Acc')
+            bounds[name].append(lip)
+
+    # certified region: the largest radius with a bound below 1, and the bound rho at this radius
+    certified = {}
+    for name in controllers:
+        certified[name] = max(((r, rho) for r, rho in zip(radii, bounds[name]) if rho < 1), default=(0., np.nan))
+        print(f"{name}: certified radius = {certified[name][0]:.2f}, rho = {certified[name][1]:.4f}")
+
+    fig, ax = plt.subplots(figsize=(7, 4))
+    for name in controllers:
+        ax.plot(radii, bounds[name], 'o-', label=name)
+    ax.axhline(1., color='k', linestyle='--', label='certified below this line')
+    ax.set_xlabel('radius of the region around the equilibrium')
+    ax.set_ylabel('closed-loop Lipschitz bound')
+    ax.legend()
+    plt.show()
+
+
+    """Step 4. Check the certificate in simulation"""
+
+    nsteps = 15
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
+    for (name, system), color in zip(systems.items(), ['tab:blue', 'tab:orange']):
+        r, rho = certified[name]
+        x_eq = equilibria[name]
+        # simulate from the boundary of the certified region
+        system.nsteps = nsteps
+        X = system({'X': (x_eq + directions.double() * r).float().unsqueeze(1)})['X'].detach().double()
+        X = X - x_eq    # relative to the equilibrium
+        distance = torch.linalg.norm(X, dim=-1).max(dim=0).values
+
+        ax1.add_patch(plt.Circle((0, 0), r, color=color, alpha=0.15, label=name))
+        ax1.plot(X[:, :, 0].T, X[:, :, 1].T, '.-', color=color, linewidth=0.8)
+        ax2.semilogy(distance, 'o-', color=color, label=name)
+        ax2.semilogy(r * rho ** np.arange(nsteps + 1), '--', color=color, label=name + ', certified rate')
+    ax1.set_xlabel('$x_1 - x_1^*$')
+    ax1.set_ylabel('$x_2 - x_2^*$')
+    ax1.set_title('certified regions and trajectories')
+    ax1.axis('equal')
+    ax1.legend()
+    ax2.set_xlabel('time step $k$')
+    ax2.set_title('largest distance to the equilibrium')
+    ax2.legend()
+    plt.show()

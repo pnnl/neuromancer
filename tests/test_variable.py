@@ -277,3 +277,29 @@ def test_slice_index(key):
     assert torch.equal(sliced(data), data['x'][key])
     assert 'slice_index' not in sliced.state_dict()
     assert not list(sliced.parameters()) and not list(sliced.buffers())
+
+
+@pytest.mark.parametrize('func', [torch.sub, torch.div, torch.pow, torch.atan2])
+def test_torch_function_variable_first_keeps_argument_order(func):
+    # A torch function called as func(variable, tensor) must evaluate func(value, tensor)
+    x = variable('x')
+    t = torch.tensor([3.0])
+    data = {'x': torch.tensor([2.0])}
+    assert torch.equal(func(x, t)(data), func(data['x'], t))
+
+
+@pytest.mark.parametrize('func', [torch.sub, torch.div, torch.pow, torch.atan2])
+def test_torch_function_tensor_first_keeps_argument_order(func):
+    x = variable('x')
+    t = torch.tensor([3.0])
+    data = {'x': torch.tensor([2.0])}
+    assert torch.equal(func(t, x)(data), func(t, data['x']))
+
+
+def test_torch_function_mixed_arguments_keep_order():
+    # Variables and plain arguments interleaved: addcdiv(input, tensor1, tensor2) = input + tensor1 / tensor2
+    x, y = variable('x'), variable('y')
+    t = torch.tensor([4.0])
+    data = {'x': torch.tensor([1.0]), 'y': torch.tensor([8.0])}
+    expr = torch.addcdiv(x, t, y, value=2.0)
+    assert torch.equal(expr(data), torch.addcdiv(data['x'], t, data['y'], value=2.0))
